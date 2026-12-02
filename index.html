@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>MHD Log Parser · AInventor</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #11181d; color: #eef5f6; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { max-width: 65rem; margin: auto; padding: clamp(1rem, 4vw, 3rem); }
+  header { border-bottom: 1px solid #3a5059; margin-bottom: 1.5rem; }
+  h1 { font-size: clamp(2rem, 6vw, 3.5rem); margin: .35rem 0; letter-spacing: -.05em; }
+  p { line-height: 1.55; }
+  .brand { color: #9ce5dc; font-weight: 700; }
+  .controls { background: #1a252c; border: 1px solid #3a5059; border-radius: .65rem; padding: 1rem; }
+  label { display: block; font-weight: 700; margin-bottom: .6rem; }
+  input { max-width: 100%; }
+  button, input::file-selector-button { font: inherit; color: #eef5f6; background: #263b45; border: 1px solid #638490; border-radius: .35rem; padding: .5rem .7rem; cursor: pointer; }
+  :focus-visible { outline: 2px solid #9ce5dc; outline-offset: 3px; }
+  .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .7rem; }
+  #status, tbody th { overflow-wrap: anywhere; }
+  .table { overflow: auto; border: 1px solid #3a5059; border-radius: .45rem; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  caption, th, td { text-align: left; padding: .55rem .65rem; }
+  caption { font-weight: 700; background: #263b45; }
+  tbody > tr { border-top: 1px solid #3a5059; }
+  td { white-space: nowrap; }
+  #warning { color: #ffd39b; }
+</style>
+<main>
+<header>
+  <span class="brand">AInventor</span>
+  <h1>MHD Log Parser</h1>
+  <p>See the recorded range and average for each channel in a BMW datalog CSV.</p>
+</header>
+<section class="controls" aria-label="Log controls">
+  <label for="file">Choose a datalog CSV</label>
+  <input id="file" type="file" accept=".csv,text/csv">
+  <div class="actions">
+    <button id="sample" type="button">Load synthetic sample</button>
+    <button id="save" type="button" hidden>Export summary</button>
+    <button id="clear" type="button" hidden>Clear log</button>
+  </div>
+</section>
+<p id="status" role="status">Choose a CSV or load the synthetic sample.</p>
+<p id="warning" role="status" hidden></p>
+<div id="results" class="table" role="region" aria-label="Channel statistics" tabindex="0" hidden>
+  <table>
+    <caption>Channel statistics in recorded units</caption>
+    <thead><tr><th scope="col">Channel</th><th scope="col">Numeric</th><th scope="col">Min</th><th scope="col">Max</th><th scope="col">Mean</th></tr></thead>
+    <tbody id="channels"></tbody>
+  </table>
+</div>
+<p>Logs stay in this tab. Export a summary to keep it after closing or reloading the page.</p>
+</main>
+<script>
+'use strict';
+const maxBytes = 10 * 1024 * 1024;
+
+// CSV reader adapted from the AInventor Tune Log Analyzer.
+function parseCSV(text) {
+  const rows = [];
+  let row = [], cell = '', quoted = false, closed = false;
+  function finishCell() {
+    row.push(cell.trim());
+    if (row.length > 160) throw new Error('CSV has more than 160 columns.');
+    cell = '';
+    closed = false;
+  }
+  function finishRow() {
+    finishCell();
+    if (row.some(Boolean)) rows.push(row);
+    if (rows.length > 75001) throw new Error('CSV has more than 75,000 data rows.');
+    row = [];
+  }
+  text = text.replace(/^\uFEFF/, '');
+  const comments = text.match(/^(?:[^\S\r\n]*#[^\r\n]*(?:\r\n|\r|\n|$))+/)?.[0] ?? '';
+  for (let i = comments.length; i < text.length; i++) {
+    const char = text[i];
+    if (quoted) {
+      if (char === '"' && text[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else if (char === '"') {
+        quoted = false;
+        closed = true;
+      } else cell += char;
+    } else if (char === ',') finishCell();
+    else if (char === '\r' || char === '\n') {
+      if (char === '\r' && text[i + 1] === '\n') i++;
+      finishRow();
+    } else if (char === '"' && !closed && !cell.trim()) {
+      cell = '';
+      quoted = true;
+    } else if (closed && /[ \t]/.test(char)) continue;
+    else if (closed || char === '"') throw new Error('Unexpected character in a quoted CSV field.');
+    else cell += char;
+  }
+  if (quoted) throw new Error('CSV contains an unclosed quote.');
+  if (cell || row.length || closed) finishRow();
+  if (rows.length < 2 || rows[0].length < 2 || !rows[0].some(header => /[a-z]/i.test(header))) {
+    throw new Error('Use a comma-separated CSV with a header and at least one data row.');
+  }
+  const headers = rows.shift();
+  if (headers.some(header => header.length > 180)) throw new Error('CSV headers must be 180 characters or fewer.');
+  if (rows.some(item => item.length > headers.length)) throw new Error('A data row has more columns than the header.');
+  const lastHeader = headers.at(-1);
+  if (/^MHD version \d/i.test(lastHeader) ||
+      (/\.bin$/i.test(lastHeader) && (/^MHD\b/i.test(lastHeader) || /^\s*#Ecu (?:CALID|PRGID):/im.test(comments)))) {
+    headers.pop();
+    for (const row of rows) if (row.length > headers.length) row.pop();
+  }
+  return {headers, rows};
+}
+
+const sampleCSV = "# Synthetic sample generated by AInventor\n#Ecu PRGID: SYNTHETIC\nTime,Boost (Bar),Coolant (*C),RPM (RPM),MHD 5.26 SYNTHETIC.bin\n0.0,-0.1,90,2000,0\n0.1,0.2,90,2300,0\n0.2,0.5,90,2600,0\n";
+
+function summarize(text) {
+  const {headers, rows} = parseCSV(text);
+  const channels = headers.map((name, index) => {
+    let count = 0;
+    let min = Infinity;
+    let max = -Infinity;
+    let mean = 0;
+    for (const row of rows) {
+      const cell = row[index] ?? '';
+      if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(cell)) continue;
+      const value = Number(cell);
+      if (!Number.isFinite(value)) continue;
+      count++;
+      min = Math.min(min, value);
+      max = Math.max(max, value);
+      const delta = value - mean;
+      mean = Number.isFinite(delta) ? mean + delta / count : mean - mean / count + value / count;
+    }
+    return {name: name || 'Column ' + (index + 1), count, min: count ? min : null,
+      max: count ? max : null, mean: count ? mean : null, flat: count >= 3 && min === max};
+  });
+  return {rowCount: rows.length, channels};
+}
+</script>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const fileInput = byId('file');
+let current;
+let loadId = 0;
+
+function reset(message) {
+  loadId++;
+  current = undefined;
+  fileInput.value = '';
+  byId('channels').replaceChildren();
+  for (const id of ['results', 'warning', 'save', 'clear']) byId(id).hidden = true;
+  byId('warning').textContent = '';
+  byId('status').textContent = message;
+}
+
+function show(text, source, synthetic = false) {
+  current = {...summarize(text), synthetic};
+  const fragment = document.createDocumentFragment();
+  for (const {name, count, min, max, mean, flat} of current.channels) {
+    const row = fragment.appendChild(document.createElement('tr'));
+    const header = row.appendChild(document.createElement('th'));
+    header.scope = 'row';
+    header.textContent = name + (flat ? ' (flat)' : '');
+    for (const value of [count, min, max, mean]) {
+      row.insertCell().textContent = value === null ? '—' : Number(value.toPrecision(10)).toString();
+    }
+  }
+  byId('channels').replaceChildren(fragment);
+  byId('status').textContent = source + ' · ' + current.rowCount + ' rows · ' + current.channels.length + ' channels';
+  const flatCount = current.channels.filter(channel => channel.flat).length;
+  byId('warning').textContent = flatCount + ' flat ' + (flatCount === 1 ? 'channel has' : 'channels have') +
+    ' identical values across at least three numeric readings.';
+  byId('warning').hidden = flatCount === 0;
+  for (const id of ['results', 'save', 'clear']) byId(id).hidden = false;
+}
+
+fileInput.addEventListener('change', async () => {
+  const file = fileInput.files[0];
+  if (!file) return;
+  reset('Reading CSV…');
+  const pending = loadId;
+  try {
+    if (file.size > maxBytes) throw new Error('Choose a CSV of 10 MiB or less.');
+    const text = await file.text();
+    if (pending === loadId) show(text, file.name);
+  } catch (error) {
+    if (pending === loadId) reset(error.message);
+  }
+});
+byId('sample').addEventListener('click', () => {
+  reset('Loading sample…');
+  show(sampleCSV, 'Synthetic sample', true);
+});
+byId('clear').addEventListener('click', () => {
+  reset('Log cleared. Choose a CSV or load the synthetic sample.');
+  fileInput.focus();
+});
+byId('save').addEventListener('click', () => {
+  const file = new Blob([JSON.stringify(current, null, 2) + '\n'], {type: 'application/json'});
+  const url = URL.createObjectURL(file);
+  const download = document.createElement('a');
+  download.href = url;
+  download.download = current.synthetic ? 'synthetic-channel-summary.json' : 'channel-summary.json';
+  download.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+</script>
